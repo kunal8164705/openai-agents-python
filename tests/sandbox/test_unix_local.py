@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -30,6 +31,7 @@ from agents.sandbox import (
     SandboxRunConfig,
 )
 from agents.sandbox.capabilities import Shell
+from agents.sandbox.entries import LocalDir
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
     ExecNonZeroError,
@@ -112,6 +114,34 @@ async def test_unix_local_start_cancellation_waits_for_workspace_creation(
         release.set()
         await asyncio.gather(task, return_exceptions=True)
         await session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unix_local_local_dir_keeps_source_execute_bits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    scripts = tmp_path / "bundle" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "run.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    # A host checkout made under umask 077 leaves scripts readable and executable only by the owner.
+    (scripts / "run.sh").chmod(0o700)
+    (scripts / "notes.txt").write_text("notes\n", encoding="utf-8")
+    (scripts / "notes.txt").chmod(0o644)
+    workspace = tmp_path / "workspace"
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    manifest = Manifest(root=str(workspace), entries={"bundle": LocalDir(src=Path("bundle"))})
+
+    async with await client.create(manifest=manifest) as session:
+        result = await session.exec("./bundle/scripts/run.sh")
+
+    assert result.exit_code == 0
+    assert result.stdout == b"ok\n"
+    script_mode = stat.S_IMODE((workspace / "bundle/scripts/run.sh").stat().st_mode)
+    notes_mode = stat.S_IMODE((workspace / "bundle/scripts/notes.txt").stat().st_mode)
+    # Only the source's execute bits are added, so read access matches a plain copy.
+    assert script_mode == notes_mode | 0o100
+    assert notes_mode & 0o111 == 0
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field, field_serializer, field_validator
 
 from ..errors import (
+    ExecNonZeroError,
     GitCloneError,
     GitCopyError,
     GitMissingInImageError,
@@ -496,6 +497,7 @@ class LocalDir(BaseEntry):
             )
             with os.fdopen(fd, "rb") as f:
                 fd = None
+                src_mode = os.fstat(f.fileno()).st_mode
                 checksum = _sha256_handle(f)
                 f.seek(0)
                 await session.mkdir(child_dest.parent, parents=True, user=user)
@@ -505,6 +507,17 @@ class LocalDir(BaseEntry):
         finally:
             if fd is not None:
                 os.close(fd)
+        # Writes create files without execute bits, so add back the ones the source has.
+        if src_mode & stat.S_IXUSR:
+            classes = "".join(
+                name
+                for name, bit in (("u", stat.S_IXUSR), ("g", stat.S_IXGRP), ("o", stat.S_IXOTH))
+                if src_mode & bit
+            )
+            command = ("chmod", f"{classes}+x", sandbox_path_str(child_dest))
+            result = await session.exec(*command, shell=False, user=user)
+            if not result.ok():
+                raise ExecNonZeroError(result, command=command)
         return MaterializedFile(path=child_dest, sha256=checksum)
 
     def _open_local_dir_file_for_copy(
