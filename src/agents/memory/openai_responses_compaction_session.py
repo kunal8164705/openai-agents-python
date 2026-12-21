@@ -184,6 +184,12 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         # append-to-compaction gap. A later wrapper mutation revokes that one
         # pending automatic replacement without inferring ownership from history.
         self._mutation_generation = 0
+        self._generation_scope = self._compaction_scope
+
+    @property
+    def _compaction_scope(self) -> object | None:
+        scope = getattr(self.underlying_session, "_compaction_scope", None)
+        return scope if isinstance(scope, tuple) else None
 
     @property
     def _ignore_ids_for_matching(self) -> bool:
@@ -229,6 +235,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         retrieval default exposes fewer items to the compaction request. A finite
         max_rollback_items budget checks the complete rollback history before loading
         candidates, including forced calls. Overflow leaves history unchanged.
+        For AdvancedSQLiteSession, supply a response_id on each call that needs
+        previous_response_id mode. A stored ID may belong to another branch.
         """
         await self._run_compaction(args, wrapper=wrapper)
 
@@ -282,8 +290,13 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         prepare_items: Callable[[list[TResponseInputItem]], list[TResponseInputItem]] | None = None,
         read_snapshot: Callable[[int], Awaitable[_CompactionSnapshot | None]] | None = None,
     ) -> None:
+        scope = self._compaction_scope
+        requires_snapshot = scope is not None
         if args and args.get("response_id"):
             self._response_id = args["response_id"]
+        elif requires_snapshot:
+            # A retained response may belong to a different branch.
+            self._response_id = None
         requested_mode = args.get("compaction_mode") if args else None
         if args and "store" in args:
             store = args["store"]
@@ -311,13 +324,42 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         # Keep the saved response ID and store setting even if the run stops.
         if is_automatic and _stop_requested():
             return
-        if not is_automatic and self.max_rollback_items is not None:
-            # Check before even a default-unlimited candidate read. Time-filtered
-            # stores can change during the request despite the wrapper mutation lock.
+        snapshot: _CompactionSnapshot | None = None
+        if read_snapshot is None:
+            read_snapshot = getattr(self.underlying_session, "_get_compaction_snapshot", None)
+        if not is_automatic and requires_snapshot:
+            # Pin manual input and replacement to the same branch across the API await.
+            if read_snapshot is None:
+                return
+            limit = (
+                _ALL_SESSION_ITEMS_LIMIT
+                if self.max_rollback_items is None
+                else self.max_rollback_items + 1
+            )
+            snapshot = await read_snapshot(limit)
+            if snapshot is None:
+                raise ValueError("Cannot safely compact incomplete branch history")
+            if self.max_rollback_items is not None and (
+                not snapshot.complete or len(snapshot.items) > self.max_rollback_items
+            ):
+                raise ValueError(
+                    "Compaction history exceeds max_rollback_items; history was retained"
+                )
+            if not snapshot.complete:
+                raise ValueError("Cannot safely compact incomplete branch history")
+        elif not is_automatic and self.max_rollback_items is not None:
             await self._get_all_underlying_session_items()
+
         compaction_candidate_items, session_items, _ = await self._ensure_compaction_candidates(
             read_items
         )
+        if snapshot is not None:
+            if scope is not self._compaction_scope:
+                return
+            if session_items and session_items != _normalize_compaction_session_items(
+                snapshot.items[-len(session_items) :]
+            ):
+                return
         if is_automatic and _stop_requested():
             return
 
@@ -339,7 +381,6 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             )
             return
 
-        snapshot: _CompactionSnapshot | None = None
         suffix_start = 0
         if is_automatic:
             model_exchange: tuple[tuple[str, ...], ReasoningItemIdPolicy | None] = getattr(
@@ -348,12 +389,16 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             model_items, reasoning_item_id_policy = model_exchange
             approved_session_items = session_items
             approved_mode = resolved_mode
-            if read_snapshot is None:
-                read_snapshot = getattr(self.underlying_session, "_get_compaction_snapshot", None)
             if read_snapshot is not None:
                 snapshot = await read_snapshot(len(model_items) + 1)
                 if _stop_requested():
                     return
+            # A sibling containing only a shared prefix can match the model exchange.
+            # Require the selection that owned the Runner read until the snapshot is pinned.
+            if requires_snapshot and (
+                snapshot is None or self._generation_scope is not self._compaction_scope
+            ):
+                return
             if snapshot is not None:
                 session_items = _normalize_compaction_session_items(snapshot.items)
                 complete = snapshot.complete
@@ -561,6 +606,13 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         """Read one Runner snapshot with its exact wrapper generation."""
         async with self._mutation_lock:
             # Read through the outer Session so its decryption and filtering still apply.
+            scope = self._compaction_scope
+            if self._generation_scope is not scope:
+                # A new branch selection invalidates every outstanding Runner read,
+                # including reads made before switching away and back.
+                self._generation_scope = scope
+                self._mutation_generation += 1
+                self._deferred_response_id = None
             items = await read_items()
             return items, self._mutation_generation
 
@@ -731,11 +783,18 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         response_id: str,
         store: bool | None = None,
         *,
+        expected_generation: int | None = None,
         read_items: Callable[[int | None], Awaitable[tuple[list[TResponseInputItem], bool]]]
         | None = None,
     ) -> None:
         async with self._mutation_lock:
-            if self._deferred_response_id is not None or _stop_requested():
+            scope = self._compaction_scope
+            if (
+                (scope is not None and expected_generation != self._mutation_generation)
+                or scope is not self._generation_scope
+                or self._deferred_response_id is not None
+                or _stop_requested()
+            ):
                 return
             compaction_candidate_items, session_items, _ = await self._ensure_compaction_candidates(
                 read_items
@@ -755,10 +814,12 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                     "session_items": session_items,
                 }
             )
-            if should_compact:
+            if should_compact and scope is self._compaction_scope:
                 self._deferred_response_id = response_id
 
     def _get_deferred_compaction_response_id(self) -> str | None:
+        if self._generation_scope is not self._compaction_scope:
+            return None
         return self._deferred_response_id
 
     def _clear_deferred_compaction(self) -> None:
@@ -779,7 +840,11 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         # the mutation lock. Any intervening mutation revokes ownership, including a write
         # that completes while the outer Session is awaiting acknowledgement after our append.
         await write_items()
-        if expected_generation is not None and self._mutation_generation == expected_generation + 1:
+        if (
+            expected_generation is not None
+            and self._mutation_generation == expected_generation + 1
+            and self._generation_scope is self._compaction_scope
+        ):
             return self._mutation_generation
         return None
 
@@ -856,7 +921,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             # Resolve the wrapped policy before consulting the cache: visibility can
             # change without a wrapper mutation, for example when encrypted items expire.
             read_items = getattr(self.underlying_session, "_read_compaction_items", None)
-        cache_snapshot = read_items is None and limit is None
+        # A direct branch switch bypasses this wrapper, including between tool turns.
+        cache_snapshot = read_items is None and limit is None and self._compaction_scope is None
         if (
             cache_snapshot
             and self._compaction_candidate_items is not None

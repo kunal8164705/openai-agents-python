@@ -25,6 +25,7 @@ from ...logger import (
     log_model_and_tool_action_error,
 )
 from ...memory import SQLiteSession
+from ...memory.session import _CompactionSnapshot
 from ...memory.session_settings import SessionSettings, resolve_session_limit
 from ...memory.sqlite_session import _await_mutation
 
@@ -553,6 +554,126 @@ class AdvancedSQLiteSession(SQLiteSession):
 
     _windowed_get_items = get_items
 
+    @property
+    def _compaction_scope(self) -> tuple[str, int]:
+        # Every switch publishes a new tuple, even when returning to the same branch.
+        # Replacement must use a snapshot because clearing would destroy every branch.
+        return self._branch_state
+
+    async def _get_compaction_snapshot(
+        self, limit: int, *, prune_prefix: Callable[[TResponseInputItem], bool] | None = None
+    ) -> _CompactionSnapshot | None:
+        if type(self) is not AdvancedSQLiteSession:
+            return None
+        self._check_not_closed()
+
+        def rows(
+            conn: sqlite3.Connection, branch: str, *, oldest: bool = False
+        ) -> list[tuple[int, int, str]]:
+            order = "ASC" if oldest else "DESC"
+            return conn.execute(
+                f"""
+                SELECT s.id, s.message_id, m.message_data
+                FROM message_structure s JOIN {self.messages_table} m
+                ON m.id = s.message_id AND m.session_id = s.session_id
+                WHERE s.session_id = ? AND s.branch_id = ?
+                ORDER BY s.sequence_number {order} LIMIT ?
+                """,
+                (self.session_id, branch, limit),
+            ).fetchall()
+
+        def read() -> tuple[str, int, list[tuple[int, int, str]], bool]:
+            with self._locked_connection() as conn:
+                branch = self._resolve_read_branch(conn, None)
+                window = rows(conn, branch)
+                complete = (
+                    len(window) < limit
+                    or not conn.execute(
+                        "SELECT 1 FROM message_structure WHERE session_id = ? AND branch_id = ? "
+                        "LIMIT 1 OFFSET ?",
+                        (self.session_id, branch, limit),
+                    ).fetchone()
+                )
+                return branch, self._generation, window, complete
+
+        branch, generation, observed, complete = await asyncio.to_thread(read)
+        window = observed[::-1]
+        try:
+            items = [json.loads(data) for _, _, data in window]
+        except (json.JSONDecodeError, TypeError):
+            return None
+        # A skipped row would shift the correspondence between logical and stored items.
+        if any(item is None for item in items):
+            return None
+
+        async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
+            def replace() -> bool:
+                with self._write_connection() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._refresh_branch_after_external_clear(conn)
+                    if generation != self._generation or rows(conn, branch) != observed:
+                        conn.rollback()
+                        return False
+                    if branch != "main":
+                        self._require_active_branch(conn, branch)
+
+                    # Only the selected structure links belong to this replacement.
+                    # Shared message rows remain owned by their other branches.
+                    def unlink(links: list[tuple[int, int, str]]) -> None:
+                        conn.executemany(
+                            "DELETE FROM message_structure WHERE session_id = ? "
+                            "AND branch_id = ? AND id = ?",
+                            ((self.session_id, branch, row_id) for row_id, _, _ in links),
+                        )
+                        for _, message_id, _ in links:
+                            self._cleanup_orphaned_messages_sync(conn, message_id=message_id)
+
+                    unlink(window[start:])
+                    # Only the authenticated, contiguous expired prefix may be reclaimed.
+                    if prune_prefix is not None:
+                        while prefix := rows(conn, branch, oldest=True):
+                            expired = 0
+                            for _, _, data in prefix:
+                                try:
+                                    item = json.loads(data)
+                                except (json.JSONDecodeError, TypeError):
+                                    break
+                                if not prune_prefix(item):
+                                    break
+                                expired += 1
+                            unlink(prefix[:expired])
+                            if expired < limit:
+                                break
+                    conn.execute(
+                        """
+                        DELETE FROM turn_usage WHERE session_id = ? AND branch_id = ?
+                        AND NOT EXISTS (
+                            SELECT 1 FROM message_structure s
+                            WHERE s.session_id = turn_usage.session_id
+                            AND s.branch_id = turn_usage.branch_id
+                            AND s.user_turn_number = turn_usage.user_turn_number
+                        )
+                        """,
+                        (self.session_id, branch),
+                    )
+                    if output:
+                        self._insert_items(conn, output)
+                        self._insert_structure_metadata(conn, output, branch)
+                    else:
+                        conn.execute(
+                            """UPDATE branch_reservations SET is_empty = 1
+                               WHERE session_id = ? AND branch_id = ? AND clear_generation = ?
+                               AND NOT EXISTS (SELECT 1 FROM message_structure
+                                               WHERE session_id = ? AND branch_id = ?)""",
+                            (self.session_id, branch, generation, self.session_id, branch),
+                        )
+                    conn.commit()
+                    return True
+
+            return await _await_mutation(self._run_ordered_turn_operation(replace))
+
+        return _CompactionSnapshot(items, complete, replace_suffix)
+
     async def pop_item(self) -> TResponseInputItem | None:
         """Remove and return the most recent item from the current branch.
 
@@ -734,6 +855,10 @@ class AdvancedSQLiteSession(SQLiteSession):
         Args:
             result: The result from the run
         """
+        # Automatic replacement removed this run's turn. The latest remaining turn
+        # may belong to an older run, even when the replacement contains a summary.
+        if getattr(result.context_wrapper, "_session_compaction_completed", False) is True:
+            return
         try:
             if result.context_wrapper.usage is not None:
                 # Capture the current turn together with an anchor that pins the

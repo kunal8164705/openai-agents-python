@@ -805,11 +805,19 @@ async def _apply_post_write_compaction(
     if has_local_tool_outputs:
         defer_compaction = getattr(session, "_defer_compaction", None)
         if callable(defer_compaction):
+            # Carry the originating read through the deferred decision without exposing
+            # the run context to a backend that does not accept it.
+            ownership = {}
+            if isinstance(getattr(session, "_compaction_scope", None), tuple):
+                ownership["expected_generation"] = getattr(
+                    wrapper, "_session_compaction_generation", None
+                )
             await _call_session_method(
                 defer_compaction,
                 response_id,
                 store=store,
                 wrapper=_get_session_wrapper(session, wrapper),
+                **ownership,
             )
         logger.debug(
             "skip: deferring compaction for response %s due to local tool outputs",
