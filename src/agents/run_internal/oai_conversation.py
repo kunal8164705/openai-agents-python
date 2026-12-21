@@ -93,6 +93,16 @@ def _extract_call_id(item: Any) -> str | None:
     return call_id if isinstance(call_id, str) else None
 
 
+def _tool_result_digest(item: Any) -> str | None:
+    """Identify results whose delivery cannot be inferred from an output field."""
+    if isinstance(item, dict) and (
+        item.get("type") == "mcp_approval_response"
+        or (item.get("type") == "apply_patch_call_output" and "output" not in item)
+    ):
+        return digest_input_item(item)
+    return None
+
+
 def _has_output_payload(item: Any) -> bool:
     """Return True when an item carries a local tool output payload."""
     return (isinstance(item, dict) and "output" in item) or hasattr(item, "output")
@@ -230,7 +240,9 @@ class OpenAIServerConversationTracker:
         # blindly using model_responses[-1] (which may have response_id=None for non-Responses
         # providers and would silently break the chain).
         latest_response_id: str | None = None
+        accepted_results: set[str] = set()
         for response in model_responses:
+            accepted_results.update(response._accepted_tool_result_digests)
             if response.response_id is not None:
                 latest_response_id = response.response_id
             for output_item in response.output:
@@ -294,6 +306,7 @@ class OpenAIServerConversationTracker:
                     continue
                 should_mark = (
                     item_id is not None
+                    or _tool_result_digest(raw_item) in accepted_results
                     or (has_call_id and (has_output_payload or is_tool_call_item))
                     or is_input_item
                     or is_tool_search_item
@@ -709,14 +722,17 @@ class OpenAIServerConversationTracker:
         self.delivered_item_sources[id(item)] = (item, source_item, input_id)
         return source_item, input_id
 
-    def mark_input_as_accepted(self, items: Sequence[TResponseInputItem]) -> set[str]:
+    def mark_input_as_accepted(
+        self, items: Sequence[TResponseInputItem], response: ModelResponse
+    ) -> None:
         """Record pending-input occurrences present in a successful server request."""
-        accepted_ids: set[str] = set()
+        accepted_results: list[str] = []
         for item in items:
             if item is None:
                 continue
-            _source_item, input_id = self._delivery_source(item)
+            source_item, input_id = self._delivery_source(item)
             if input_id is not None:
-                accepted_ids.add(input_id)
-        self.accepted_input_item_ids.update(accepted_ids)
-        return accepted_ids
+                self.accepted_input_item_ids.add(input_id)
+            elif (digest := _tool_result_digest(source_item)) is not None:
+                accepted_results.append(digest)
+        response._accepted_tool_result_digests = tuple(accepted_results)
