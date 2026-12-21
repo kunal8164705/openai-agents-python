@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.29.0](https://github.com/openai/openai-agents-python/compare/v0.28.0...v0.29.0) (2026-12-21)
+
+
+### Features
+
+* add an optional A2A Agent executor ([#6670](https://github.com/openai/openai-agents-python/issues/6670)) ([838fd6d](https://github.com/openai/openai-agents-python/commit/838fd6d3b7f1c8b0b27c40284f9a816235376d15))
+* add camera-assisted clothing stock checks to the GPT-Live example ([c671013](https://github.com/openai/openai-agents-python/commit/c671013a51ed61c3ac7610aa0680d46f45ab6ff8))
+* add cooperative cancellation for non-streaming Runner tasks ([#6778](https://github.com/openai/openai-agents-python/issues/6778)) ([efd5a2d](https://github.com/openai/openai-agents-python/commit/efd5a2db80cca05c4f45d4bc4cc2ec17f5d2e536))
+* expose Agents SDK runs through an optional A2A executor ([838fd6d](https://github.com/openai/openai-agents-python/commit/838fd6d3b7f1c8b0b27c40284f9a816235376d15))
+
+
+### Bug Fixes
+
+* accept advertised argument names for strict tools with AliasPath ([#6823](https://github.com/openai/openai-agents-python/issues/6823)) ([2e66aa0](https://github.com/openai/openai-agents-python/commit/2e66aa013ca738e06b1cd4d4890a0511de687065))
+* **apply-diff:** reject ambiguous matches across repeated anchors ([#6861](https://github.com/openai/openai-agents-python/issues/6861)) ([938c7e4](https://github.com/openai/openai-agents-python/commit/938c7e4f1493b4f2ca40b8f563f4493672a4e82a))
+* **computer:** initialize each tool once per run context ([#6856](https://github.com/openai/openai-agents-python/issues/6856)) ([b07ee09](https://github.com/openai/openai-agents-python/commit/b07ee0930a2a070d1cc4935478d049fd556e3b44))
+* **examples:** return 400 for missing Twilio SIP webhook headers ([#6863](https://github.com/openai/openai-agents-python/issues/6863)) ([810edd4](https://github.com/openai/openai-agents-python/commit/810edd4bca8154a7f78985bd78826e2601ff55ef))
+* finish streamed teardown after cancellation ([#6831](https://github.com/openai/openai-agents-python/issues/6831)) ([88c051a](https://github.com/openai/openai-agents-python/commit/88c051acdf05b4d24bda4937641392a0e0f40602))
+* **mcp:** avoid hashing non-string required entries ([#6835](https://github.com/openai/openai-agents-python/issues/6835)) ([948fa82](https://github.com/openai/openai-agents-python/commit/948fa82c21757341a048fcd53fa34863490b0ada))
+* **mcp:** honor retry backoff for ambiguous tool errors ([#6842](https://github.com/openai/openai-agents-python/issues/6842)) ([dc50355](https://github.com/openai/openai-agents-python/commit/dc5035536fd64e1c4ee17f7faa31cf1ec02ea506))
+* **memory:** restore computer screenshots in Conversations sessions ([#6865](https://github.com/openai/openai-agents-python/issues/6865)) ([fe618f2](https://github.com/openai/openai-agents-python/commit/fe618f2b9acf57d3428c5e78b69be18a32ceece2))
+* **models:** reject cancelled Responses before tool execution ([#6864](https://github.com/openai/openai-agents-python/issues/6864)) ([d88bdeb](https://github.com/openai/openai-agents-python/commit/d88bdeb6aaff29326ecc743c104199eaca17ed88))
+* Preserve completed input guardrail results when a sibling raises ([d5d3b09](https://github.com/openai/openai-agents-python/commit/d5d3b09bbb81fd821cb3fc0811f7a1c1727a47d7))
+* preserve completed input guardrail results when a sibling raises ([#6828](https://github.com/openai/openai-agents-python/issues/6828)) ([d5d3b09](https://github.com/openai/openai-agents-python/commit/d5d3b09bbb81fd821cb3fc0811f7a1c1727a47d7))
+* Preserve optional MCP arguments during strict schema conversion ([d266a1c](https://github.com/openai/openai-agents-python/commit/d266a1c32fcdd213852079548fa6117c5901d00c))
+* preserve optional MCP arguments during strict schema conversion ([#6830](https://github.com/openai/openai-agents-python/issues/6830)) ([d266a1c](https://github.com/openai/openai-agents-python/commit/d266a1c32fcdd213852079548fa6117c5901d00c))
+* preserve shared input paths in strict function tools ([#6836](https://github.com/openai/openai-agents-python/issues/6836)) ([3907a0e](https://github.com/openai/openai-agents-python/commit/3907a0ebe7a7514f9ae33fd2931d443754560ca5))
+* **realtime:** scope model overrides to a single connection ([#6866](https://github.com/openai/openai-agents-python/issues/6866)) ([569ed3c](https://github.com/openai/openai-agents-python/commit/569ed3cecda6096d45ca0dd8286467bbc6a194c9))
+* Respect uv index configuration across development workflows ([3661d0a](https://github.com/openai/openai-agents-python/commit/3661d0a1d9e700e46e5e5083b385ed8ef304fce2))
+* respect uv index configuration across development workflows ([#6824](https://github.com/openai/openai-agents-python/issues/6824)) ([3661d0a](https://github.com/openai/openai-agents-python/commit/3661d0a1d9e700e46e5e5083b385ed8ef304fce2))
+* **sandbox:** preserve filename whitespace in directory listings ([#6860](https://github.com/openai/openai-agents-python/issues/6860)) ([e02b373](https://github.com/openai/openai-agents-python/commit/e02b373b66787b0757ba80273f7750037d139c1a))
+* Stop streamed output checks on input guardrail rejection ([b8b429e](https://github.com/openai/openai-agents-python/commit/b8b429e430d56c197226cf22c2b541f41e01981f))
+* stop streamed output checks on input guardrail rejection ([#6829](https://github.com/openai/openai-agents-python/issues/6829)) ([b8b429e](https://github.com/openai/openai-agents-python/commit/b8b429e430d56c197226cf22c2b541f41e01981f))
+* **streaming:** retain reported usage when a read fails after completion ([#6839](https://github.com/openai/openai-agents-python/issues/6839)) ([8e4f9c5](https://github.com/openai/openai-agents-python/commit/8e4f9c5542e32eef17f4cf7a2ac9e19eff3fd44c))
+* **tracing:** respect positional-only timeouts during processor shutdown ([#6838](https://github.com/openai/openai-agents-python/issues/6838)) ([5c85702](https://github.com/openai/openai-agents-python/commit/5c85702e0d045bcc050ec2c155606524d2f663dc))
+
 ## [0.28.0](https://github.com/openai/openai-agents-python/compare/v0.27.0...v0.28.0) (2026-12-18)
 
 
