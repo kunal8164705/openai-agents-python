@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import errno
 import io
 import os
 import queue
 import shutil
+import signal
 import socket
+import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -3704,6 +3708,13 @@ def test_s3_files_mount_rejects_docker_volume_mount() -> None:
         )
 
 
+def _without_exec_group_wrapper(cmd: list[str]) -> list[str]:
+    # Fakes record the caller's command; tests assert the timeout wrapper separately.
+    if cmd[:3] == ["sh", "-c", docker_sandbox._EXEC_GROUP_WRAPPER_SCRIPT]:
+        return cmd[5:]
+    return cmd
+
+
 class _ExecRunContainer:
     def __init__(
         self,
@@ -3713,6 +3724,7 @@ class _ExecRunContainer:
         exec_output: tuple[bytes | None, bytes | None] = (b"", b""),
     ) -> None:
         self.exec_calls: list[dict[str, object]] = []
+        self.raw_cmds: list[list[str]] = []
         self._workspace_exists = workspace_exists
         self._exec_exit_code = exec_exit_code
         self._exec_output = exec_output
@@ -3724,7 +3736,12 @@ class _ExecRunContainer:
         workdir: str | None = None,
         user: str = "",
     ) -> object:
-        call: dict[str, object] = {"cmd": cmd, "demux": demux, "workdir": workdir}
+        self.raw_cmds.append(cmd)
+        call: dict[str, object] = {
+            "cmd": _without_exec_group_wrapper(cmd),
+            "demux": demux,
+            "workdir": workdir,
+        }
         if user:
             call["user"] = user
         self.exec_calls.append(call)
@@ -3791,6 +3808,7 @@ class _ResumeContainer:
         workdir: str | None = None,
         user: str = "",
     ) -> object:
+        cmd = _without_exec_group_wrapper(cmd)
         call: dict[str, object] = {"cmd": cmd, "demux": demux, "workdir": workdir}
         if user:
             call["user"] = user
@@ -3969,18 +3987,80 @@ async def test_docker_exec_timeout_uses_shared_executor(monkeypatch: pytest.Monk
         docker_sandbox._DOCKER_EXECUTOR,
         docker_sandbox._DOCKER_EXECUTOR,
     ]
-    assert container.exec_calls == [
-        {
-            "cmd": ["sh", "-lc", "pkill -f -- 'sleep 10' >/dev/null 2>&1 || true"],
-            "demux": True,
-            "workdir": None,
-        },
-        {
-            "cmd": ["sh", "-lc", "pkill -f -- 'sleep 20' >/dev/null 2>&1 || true"],
-            "demux": True,
-            "workdir": None,
-        },
+    kill_cmds = [call["cmd"] for call in container.exec_calls]
+    assert [cmd[:4] for cmd in kill_cmds] == [
+        ["sh", "-c", docker_sandbox._KILL_EXEC_GROUP_SCRIPT, "sh"],
+        ["sh", "-c", docker_sandbox._KILL_EXEC_GROUP_SCRIPT, "sh"],
     ]
+    assert [len(cmd) for cmd in kill_cmds] == [5, 5]
+    # Each timed-out exec is stopped by its own ID, never by matching its command text.
+    assert kill_cmds[0][4] != kill_cmds[1][4]
+
+
+def _proc_stat_fields(pid: int) -> list[str] | None:
+    # Fields after the command name: state, ppid, pgrp, session, and so on.
+    try:
+        with open(f"/proc/{pid}/stat") as stat_file:
+            return stat_file.read().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def _process_gone(pid: int) -> bool:
+    fields = _proc_stat_fields(pid)
+    return fields is None or fields[0] == "Z"
+
+
+def _wait_until(predicate: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not predicate():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _wait_for_pid_file(path: Path) -> int:
+    _wait_until(lambda: path.exists() and path.read_text().strip() != "")
+    return int(path.read_text())
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or shutil.which("setsid") is None,
+    reason="needs /proc and setsid",
+)
+def test_docker_exec_timeout_kill_script_stops_only_the_timed_out_group(tmp_path: Path) -> None:
+    # Docker starts every exec as its own process group leader, which start_new_session mirrors.
+    exec_id = uuid.uuid4().hex
+    command = 'sleep 60 & echo "$!" > child; setsid sleep 60 & echo "$!" > detached; wait'
+    timed_out = subprocess.Popen(
+        ["sh", "-c", docker_sandbox._EXEC_GROUP_WRAPPER_SCRIPT, "sh", exec_id, "sh", "-c", command],
+        cwd=tmp_path,
+        start_new_session=True,
+    )
+    unrelated = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    detached_pid: int | None = None
+    try:
+        child_pid = _wait_for_pid_file(tmp_path / "child")
+        detached_pid = _wait_for_pid_file(tmp_path / "detached")
+        pid = detached_pid
+        # Wait until setsid has moved the detached job into its own session.
+        _wait_until(lambda: (_proc_stat_fields(pid) or ["", "", "", ""])[3] == str(pid))
+
+        subprocess.run(
+            ["sh", "-c", docker_sandbox._KILL_EXEC_GROUP_SCRIPT, "sh", exec_id], check=True
+        )
+
+        assert timed_out.wait(timeout=10) == -9
+        _wait_until(lambda: _process_gone(child_pid))
+        assert unrelated.poll() is None
+        assert not _process_gone(detached_pid)
+    finally:
+        for process in (timed_out, unrelated):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        if detached_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(detached_pid, signal.SIGKILL)
 
 
 @pytest.mark.asyncio
@@ -4155,6 +4235,10 @@ async def test_docker_exec_uses_native_docker_user_without_sudo(
             "user": "sandbox-user",
         }
     ]
+    # A command with a timeout runs under the wrapper that records its process group.
+    [raw_cmd] = container.raw_cmds
+    assert raw_cmd[:4] == ["sh", "-c", docker_sandbox._EXEC_GROUP_WRAPPER_SCRIPT, "sh"]
+    assert raw_cmd[5:] == ["sh", "-lc", "whoami"]
 
 
 @pytest.mark.asyncio

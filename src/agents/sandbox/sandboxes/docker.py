@@ -167,6 +167,31 @@ _LENGTH_FRAMED_STDIN_SCRIPT = (
 )
 
 
+# Each `docker exec` process leads its own process group, and its children inherit that group
+# and this variable, so the wrapper records which group a timeout must stop.
+_EXEC_GROUP_ENV = "AGENTS_SANDBOX_EXEC_ID"
+_EXEC_GROUP_WRAPPER_SCRIPT = (
+    f'{_EXEC_GROUP_ENV}="$1:$$"; export {_EXEC_GROUP_ENV}; shift; exec "$@"'
+)
+
+# This uses only POSIX sh and /proc because images such as python:*-slim ship without pkill.
+# It signals the recorded group only while a process carrying this exec's ID is still in it,
+# so a reused group ID is never signalled and jobs the command moved to another group are
+# left alone.
+_KILL_EXEC_GROUP_SCRIPT = (
+    'exec_id="$1"\n'
+    "exec 2>/dev/null\n"
+    f'for environ in $(grep -l -F "{_EXEC_GROUP_ENV}=$exec_id:" /proc/[0-9]*/environ); do\n'
+    '  proc_dir="${environ%/environ}"\n'
+    '  pgid="$(tr "\\000" "\\n" < "$proc_dir/environ"'
+    f' | sed -n "s/^{_EXEC_GROUP_ENV}=$exec_id://p")"\n'
+    '  [ -n "$pgid" ] || continue\n'
+    '  stat="$(cat "$proc_dir/stat")" || continue\n'
+    "  set -- ${stat##*) }\n"
+    '  if [ "$3" = "$pgid" ]; then kill -s KILL -- "-$pgid"; exit 0; fi\n'
+    "done\n"
+)
+
 _PREPARE_USER_PTY_PID_SCRIPT = (
     'pid_path="$1"\n'
     'pid_user="$2"\n'
@@ -642,6 +667,11 @@ class DockerSandboxSession(BaseSandboxSession):
         command_for_errors: tuple[str | Path, ...],
         kill_on_timeout: bool,
     ) -> ExecResult:
+        exec_group_id: str | None = None
+        if kill_on_timeout and timeout is not None:
+            exec_group_id = uuid.uuid4().hex
+            cmd = ["sh", "-c", _EXEC_GROUP_WRAPPER_SCRIPT, "sh", exec_group_id, *cmd]
+
         loop = asyncio.get_running_loop()
         future = loop.run_in_executor(
             _DOCKER_EXECUTOR,
@@ -655,17 +685,12 @@ class DockerSandboxSession(BaseSandboxSession):
         try:
             exec_result = await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError as e:
-            if kill_on_timeout:
-                # Best-effort: kill processes matching the command line.
+            if exec_group_id is not None:
+                # Best-effort: stop the timed-out command's process group.
                 # If this fails, the caller still gets a timeout error.
                 try:
-                    pattern = " ".join(str(c) for c in command_for_errors).replace("'", "'\\''")
                     self._container.exec_run(
-                        cmd=[
-                            "sh",
-                            "-lc",
-                            f"pkill -f -- '{pattern}' >/dev/null 2>&1 || true",
-                        ],
+                        cmd=["sh", "-c", _KILL_EXEC_GROUP_SCRIPT, "sh", exec_group_id],
                         demux=True,
                         user=user or "",
                     )
